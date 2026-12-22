@@ -261,16 +261,16 @@ class SeizureAnalyzer:
         else:
             sources = self._bipolar_pairs(raw)
 
-        # Read and filter one channel at a time: loading the whole recording
-        # as float64 runs out of memory on long files.
+        # Read the file once, in pieces, keeping only the 18 channels (as
+        # float32), then filter them one at a time to limit memory use.
         sfreq = float(raw.info["sfreq"])
+        derived = self._read_derived(raw, sources)
         signal = None
         for i, (name, picks) in enumerate(zip(CANONICAL_18, sources)):
-            data = self._read_channel(raw, picks[0])
-            if len(picks) == 2:
-                data -= self._read_channel(raw, picks[1])
             info = mne.create_info([name], sfreq=sfreq, ch_types="eeg")
-            one = mne.io.RawArray(data[None], info, verbose=False)
+            one = mne.io.RawArray(
+                derived[i: i + 1].astype(np.float64), info, verbose=False
+            )
             if len(picks) == 1:
                 # keep annotations, so recording gaps are filtered around
                 one.set_meas_date(raw.info["meas_date"])
@@ -280,6 +280,22 @@ class SeizureAnalyzer:
                 signal = np.empty((N_CH, channel.shape[0]), dtype=np.float32)
             signal[i] = channel
         return signal
+
+    @staticmethod
+    def _read_derived(raw, sources):
+        names = list(dict.fromkeys(c for picks in sources for c in picks))
+        row = {name: i for i, name in enumerate(names)}
+        step = int(READ_CHUNK_S * raw.info["sfreq"])
+        derived = np.empty((len(sources), raw.n_times), dtype=np.float32)
+        for start in range(0, raw.n_times, step):
+            stop = min(start + step, raw.n_times)
+            block = raw.get_data(picks=names, start=start, stop=stop)
+            for i, picks in enumerate(sources):
+                data = block[row[picks[0]]]
+                if len(picks) == 2:
+                    data = data - block[row[picks[1]]]
+                derived[i, start:stop] = data
+        return derived
 
     @staticmethod
     def _read_channel(raw, name):
