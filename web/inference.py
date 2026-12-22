@@ -232,7 +232,7 @@ class SeizureAnalyzer:
         self._loaded = True
 
     def preprocess_edf(self, edf_path, line_freq=50.0):
-        raw = mne.io.read_raw_edf(str(edf_path), preload=True, verbose=False)
+        raw = mne.io.read_raw_edf(str(edf_path), preload=False, verbose=False)
 
         ren = {}
         for ch in raw.ch_names:
@@ -250,18 +250,37 @@ class SeizureAnalyzer:
 
         if has_bipolar:
             raw = self._resolve_bipolar(raw)
+            missing = [c for c in CANONICAL_18 if c not in raw.ch_names]
+            if missing:
+                raise ValueError(
+                    f"Cannot find required channels: {missing}. "
+                    f"Available: {raw.ch_names}"
+                )
+            sources = [(c,) for c in CANONICAL_18]
         else:
-            raw = self._derive_bipolar(raw)
+            sources = self._bipolar_pairs(raw)
 
-        missing = [c for c in CANONICAL_18 if c not in raw.ch_names]
-        if missing:
-            raise ValueError(
-                f"Cannot find required channels: {missing}. "
-                f"Available: {raw.ch_names}"
-            )
+        # Read and filter one channel at a time: loading the whole recording
+        # as float64 runs out of memory on long files.
+        sfreq = float(raw.info["sfreq"])
+        signal = None
+        for i, (name, picks) in enumerate(zip(CANONICAL_18, sources)):
+            if len(picks) == 1:
+                # copy() keeps annotations, so gaps are still filtered around
+                one = raw.copy().pick([picks[0]]).load_data()
+            else:
+                data = raw.get_data(picks=[picks[0]])
+                data -= raw.get_data(picks=[picks[1]])
+                info = mne.create_info([name], sfreq=sfreq, ch_types="eeg")
+                one = mne.io.RawArray(data, info, verbose=False)
+            channel = self._filter_channel(one, line_freq)
+            if signal is None:
+                signal = np.empty((N_CH, channel.shape[0]), dtype=np.float32)
+            signal[i] = channel
+        return signal
 
-        raw.pick_channels(CANONICAL_18, ordered=True)
-
+    @staticmethod
+    def _filter_channel(raw, line_freq):
         sfreq = float(raw.info["sfreq"])
         notches = [line_freq * k for k in (1, 2, 3) if line_freq * k < sfreq / 2]
         if notches:
@@ -270,12 +289,9 @@ class SeizureAnalyzer:
             BP_LOW, BP_HIGH, method="fir", phase="zero",
             fir_design="firwin", verbose=False,
         )
-        if not np.isclose(raw.info["sfreq"], TARGET_SFREQ):
+        if not np.isclose(sfreq, TARGET_SFREQ):
             raw.resample(TARGET_SFREQ, verbose=False)
-
-        signal = raw.get_data().astype(np.float32)
-        del raw
-        return signal
+        return raw.get_data()[0].astype(np.float32)
 
     @staticmethod
     def _classify_duplicate(raw, label):
@@ -349,7 +365,7 @@ class SeizureAnalyzer:
 
         return raw
 
-    def _derive_bipolar(self, raw):
+    def _bipolar_pairs(self, raw):
         by_upper = {}
         for ch in raw.ch_names:
             by_upper.setdefault(ch.upper(), ch)
@@ -365,33 +381,18 @@ class SeizureAnalyzer:
                 f"cannot derive {missing}; have {sorted(raw.ch_names)}"
             )
 
-        cache = {ch: raw.get_data(picks=[ch])[0] for ch in set(raw.ch_names)}
-        data = np.stack([
-            cache[resolve(BIPOLAR_MAP[n][0])]
-            - cache[resolve(BIPOLAR_MAP[n][1])]
-            for n in CANONICAL_18
-        ])
-        info = mne.create_info(
-            CANONICAL_18, sfreq=float(raw.info["sfreq"]), ch_types="eeg"
-        )
-        raw_new = mne.io.RawArray(data, info, verbose=False)
-        return raw_new
+        return [
+            tuple(resolve(e) for e in BIPOLAR_MAP[n]) for n in CANONICAL_18
+        ]
 
-    def _windows_from_signal(self, signal, window_n, stride_n):
-        n_samples = signal.shape[1]
-        windows = []
-        starts = []
-        for start in range(0, n_samples - window_n + 1, stride_n):
-            w = signal[:, start: start + window_n].astype(np.float32)
+    def _windows(self, signal, starts, window_n):
+        windows = np.empty((len(starts), N_CH, window_n), dtype=np.float32)
+        for i, start in enumerate(starts):
+            w = signal[:, start: start + window_n]
             mu = w.mean(axis=1, keepdims=True)
             sd = w.std(axis=1, keepdims=True) + 1e-6
-            w = (w - mu) / sd
-            windows.append(w)
-            starts.append(start)
-        return (
-            np.stack(windows) if windows else np.empty((0, N_CH, window_n)),
-            starts,
-        )
+            windows[i] = (w - mu) / sd
+        return windows
 
     @torch.no_grad()
     def _detect_batch(self, windows):
@@ -416,17 +417,14 @@ class SeizureAnalyzer:
     def detect_seizures(self, signal, threshold=0.5, batch_size=256,
                         min_event_s=8.0):
         stride_n = STAGE1_N
-        windows, starts = self._windows_from_signal(
-            signal, STAGE1_N, stride_n
-        )
-        if len(windows) == 0:
+        starts = range(0, signal.shape[1] - STAGE1_N + 1, stride_n)
+        if len(starts) == 0:
             return []
 
         all_probs = []
-        for i in range(0, len(windows), batch_size):
-            batch = windows[i: i + batch_size]
-            probs = self._detect_batch(batch)
-            all_probs.append(probs)
+        for i in range(0, len(starts), batch_size):
+            batch = self._windows(signal, starts[i: i + batch_size], STAGE1_N)
+            all_probs.append(self._detect_batch(batch))
         all_probs = np.concatenate(all_probs)
 
         seizure_mask = all_probs > threshold
@@ -480,41 +478,24 @@ class SeizureAnalyzer:
             ev_end = int(ev_end_s * TARGET_SFREQ)
 
             stride_n = int(STAGE2_STRIDE_S * TARGET_SFREQ)
-            windows = []
-            window_starts = []
-
-            for s in range(ev_start, ev_end - STAGE2_N + 1, stride_n):
-                w = signal[:, s: s + STAGE2_N].astype(np.float32)
-                mu = w.mean(axis=1, keepdims=True)
-                sd = w.std(axis=1, keepdims=True) + 1e-6
-                w = (w - mu) / sd
-                windows.append(w)
-                window_starts.append(s)
-
-            if not windows:
-                duration = ev_end_s - ev_start_s
-                windows_arr = signal[:, ev_start: ev_start + STAGE2_N]
-                if windows_arr.shape[1] < STAGE2_N:
-                    windows_arr = np.pad(
-                        windows_arr,
-                        ((0, 0), (0, STAGE2_N - windows_arr.shape[1])),
-                        mode="edge",
-                    )
-                mu = windows_arr.mean(axis=1, keepdims=True)
-                sd = windows_arr.std(axis=1, keepdims=True) + 1e-6
-                windows_arr = (
-                    (windows_arr - mu) / sd
-                ).astype(np.float32)
-                windows = [windows_arr]
-                window_starts = [ev_start]
-
-            windows_np = np.stack(windows)
+            starts = range(ev_start, ev_end - STAGE2_N + 1, stride_n)
 
             all_embs = []
-            for i in range(0, len(windows_np), batch_size):
-                batch = windows_np[i: i + batch_size]
-                embs = self._embed_dual(batch)
-                all_embs.append(embs)
+            if starts:
+                for i in range(0, len(starts), batch_size):
+                    batch = self._windows(
+                        signal, starts[i: i + batch_size], STAGE2_N
+                    )
+                    all_embs.append(self._embed_dual(batch))
+            else:
+                w = signal[:, ev_start: ev_start + STAGE2_N]
+                if w.shape[1] < STAGE2_N:
+                    w = np.pad(
+                        w, ((0, 0), (0, STAGE2_N - w.shape[1])), mode="edge"
+                    )
+                all_embs.append(
+                    self._embed_dual(self._windows(w, [0], STAGE2_N))
+                )
             all_embs = np.concatenate(all_embs)
 
             probas = self.classifier.predict_proba(all_embs)
