@@ -38,7 +38,6 @@ STAGE1_N = int(round(STAGE1_WINDOW_S * TARGET_SFREQ))
 STAGE2_WINDOW_S = 10.0
 STAGE2_N = int(round(STAGE2_WINDOW_S * TARGET_SFREQ))
 STAGE2_STRIDE_S = 2.0
-READ_CHUNK_S = 300.0
 
 CNN_WIDTH = 32
 RNN_HIDDEN = 64
@@ -261,54 +260,24 @@ class SeizureAnalyzer:
         else:
             sources = self._bipolar_pairs(raw)
 
-        # Read the file once, in pieces, keeping only the 18 channels (as
-        # float32), then filter them one at a time to limit memory use.
+        # Read and filter one channel at a time: loading the whole recording
+        # as float64 runs out of memory on long files.
         sfreq = float(raw.info["sfreq"])
-        derived = self._read_derived(raw, sources)
         signal = None
         for i, (name, picks) in enumerate(zip(CANONICAL_18, sources)):
-            info = mne.create_info([name], sfreq=sfreq, ch_types="eeg")
-            one = mne.io.RawArray(
-                derived[i: i + 1].astype(np.float64), info, verbose=False
-            )
             if len(picks) == 1:
-                # keep annotations, so recording gaps are filtered around
-                one.set_meas_date(raw.info["meas_date"])
-                one.set_annotations(raw.annotations)
+                # copy() keeps annotations, so gaps are still filtered around
+                one = raw.copy().pick([picks[0]]).load_data()
+            else:
+                data = raw.get_data(picks=[picks[0]])
+                data -= raw.get_data(picks=[picks[1]])
+                info = mne.create_info([name], sfreq=sfreq, ch_types="eeg")
+                one = mne.io.RawArray(data, info, verbose=False)
             channel = self._filter_channel(one, line_freq)
             if signal is None:
                 signal = np.empty((N_CH, channel.shape[0]), dtype=np.float32)
             signal[i] = channel
         return signal
-
-    @staticmethod
-    def _read_derived(raw, sources):
-        names = list(dict.fromkeys(c for picks in sources for c in picks))
-        row = {name: i for i, name in enumerate(names)}
-        step = int(READ_CHUNK_S * raw.info["sfreq"])
-        derived = np.empty((len(sources), raw.n_times), dtype=np.float32)
-        for start in range(0, raw.n_times, step):
-            stop = min(start + step, raw.n_times)
-            block = raw.get_data(picks=names, start=start, stop=stop)
-            for i, picks in enumerate(sources):
-                data = block[row[picks[0]]]
-                if len(picks) == 2:
-                    data = data - block[row[picks[1]]]
-                derived[i, start:stop] = data
-        return derived
-
-    @staticmethod
-    def _read_channel(raw, name):
-        # MNE buffers every channel of the requested span, so asking for the
-        # whole recording costs gigabytes even for one channel. Read in pieces.
-        step = int(READ_CHUNK_S * raw.info["sfreq"])
-        data = np.empty(raw.n_times)
-        for start in range(0, raw.n_times, step):
-            stop = min(start + step, raw.n_times)
-            data[start:stop] = raw.get_data(
-                picks=[name], start=start, stop=stop
-            )[0]
-        return data
 
     @staticmethod
     def _filter_channel(raw, line_freq):
@@ -324,13 +293,14 @@ class SeizureAnalyzer:
             raw.resample(TARGET_SFREQ, verbose=False)
         return raw.get_data()[0].astype(np.float32)
 
-    def _classify_duplicate(self, raw, label):
+    @staticmethod
+    def _classify_duplicate(raw, label):
         copies = [
             c for c in raw.ch_names if c == label or c.startswith(label + "-")
         ]
         if len(copies) < 2:
             return "unknown", copies
-        d = [self._read_channel(raw, c) for c in copies[:2]]
+        d = raw.get_data(picks=copies[:2])
         if np.std(d[0]) < 1e-15 and np.std(d[1]) < 1e-15:
             return "placeholder", copies
         with np.errstate(invalid="ignore"):
